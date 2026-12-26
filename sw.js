@@ -1,7 +1,6 @@
 // Service Worker – Finanzen PWA
-const CACHE = "finanzen-v13";
+const CACHE = "finanzen-v14";
 const ASSETS = [
-  "./",
   "./finanzen.html",
   "./manifest.json",
   "./icon-192.png",
@@ -9,7 +8,7 @@ const ASSETS = [
 ];
 
 self.addEventListener("install", e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS.map(u => new Request(u, { cache: "reload" })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", e => {
@@ -22,7 +21,7 @@ self.addEventListener("activate", e => {
 self.addEventListener("fetch", e => {
   const url = new URL(e.request.url);
   // Sync-Backends nie cachen/abfangen – immer direkt ins Netz.
-  if (url.hostname.includes("jsonbin.io") || url.hostname.includes("workers.dev")) return;
+  if (e.request.method !== "GET" || url.hostname.includes("workers.dev")) return;
   // App shell: cache-first with network update.
   e.respondWith(
     caches.match(e.request).then(cached => {

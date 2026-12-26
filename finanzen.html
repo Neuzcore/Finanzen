@@ -237,10 +237,7 @@
     <p class="hint">Damit Smartphone und PC denselben Stand zeigen. Das gemeinsame Worker-Secret wird nur auf diesem Gerät gespeichert – nicht im App-Code.</p>
     <div class="field"><label>Worker Secret</label><input id="workerSecret" type="password" placeholder="gemeinsames Secret" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
     <button class="btn primary" onclick="connectSync()">Verbinden</button>
-    <div class="btn-row" style="margin-top:10px">
-      <button class="btn ghost" onclick="manualPull()">Cloud laden</button>
-      <button class="btn ghost" onclick="manualPush()">Hochladen</button>
-    </div>
+    <button class="btn ghost" onclick="manualSync()">Jetzt synchronisieren</button>
     <button class="btn danger" id="disconnectBtn" style="display:none" onclick="disconnectSync()">Verbindung trennen</button>
     <button class="btn ghost" onclick="closeSheets()">Schließen</button>
   </div>
@@ -301,7 +298,7 @@
 
 <script>
 "use strict";
-const VERSION="v1.8";
+const VERSION="v1.9";
 
 /* ---------- safe storage (works on GitHub Pages; falls back to memory) ---------- */
 const mem = {};
@@ -373,16 +370,14 @@ function defaultState(){
 }
 
 /* ---------- rolling 12-month window ---------- */
-function latestMonth(){ return state.months.reduce((a,b)=>absIdx(b.id)>absIdx(a.id)?b:a, state.months[0]); }
+function latestMonth(st){ const l=(st||state).months; return l.reduce((a,b)=>absIdx(b.id)>absIdx(a.id)?b:a, l[0]); }
 function nextIdAfter(id){ const a=absIdx(id)+1; return Math.floor(a/12)+"-"+String((a%12)+1).padStart(2,"0"); }
-function countOpen(){ return state.months.filter(m=>!m.closed).length; }
-function ensureTwelveOpen(){
+function ensureTwelveOpen(st){
+  st=st||state;
   let guard=0;
-  while(countOpen()<12 && guard++<48){
-    const last=latestMonth();
-    const nid=nextIdAfter(last.id);
-    if(state.months.find(m=>m.id===nid)) break;
-    state.months.push({ id:nid, label:monthLabelFor(nid), sections:buildCarry(last,nid) });
+  while(st.months.length<12 && guard++<48){
+    const last=latestMonth(st), nid=nextIdAfter(last.id);
+    st.months.push({ id:nid, label:monthLabelFor(nid), sections:buildCarry(last,nid) });
   }
 }
 // Sortierung für die Monatsleiste: offene Monate zuerst (chronologisch), abgeschlossene hinten.
@@ -392,43 +387,66 @@ function orderedMonths(){
   return open.concat(closed);
 }
 function firstOpenId(){ const o=state.months.filter(m=>!m.closed).sort((a,b)=>absIdx(a.id)-absIdx(b.id)); return o.length?o[0].id:state.months[0].id; }
-function normalizeAdopted(){
-  if(!state.months||!state.months.length){ state=defaultState(); return; }
-  state.months.forEach(m=>{ for(const k in m.sections){ (m.sections[k]||[]).forEach(r=>{ if(!r.kind) r.kind="monthly"; }); } });
-  state.months=state.months.filter(m=>!m.closed);
-  if(!state.months.length){ state=defaultState(); return; }
-  ensureTwelveOpen();
-  if(!state.months.find(m=>m.id===state.currentId)) state.currentId=firstOpenId();
+// Jede Position braucht für den Abgleich eine feste ID (eindeutig je Monat + Kategorie).
+// Sie wird aus dem Namen abgeleitet, damit alle Geräte für dieselbe Position dieselbe ID vergeben;
+// beim Umbenennen bleibt sie erhalten.
+function assignIds(st){
+  st.months.forEach(m=>{ for(const k in m.sections){
+    const rows=m.sections[k]||[], used=new Set(), open=[];
+    rows.forEach(r=>{ if(r.id && !used.has(r.id)) used.add(r.id); else open.push(r); });
+    open.forEach(r=>{ const b=r.name||"Position"; let id=b, n=2; while(used.has(id)) id=b+"#"+(n++); r.id=id; used.add(id); });
+  } });
+}
+// Bereinigt einen geladenen Stand (lokal, Cloud, Backup). Liefert null, wenn er keine Monate enthält.
+function normalize(st){
+  if(!st||!Array.isArray(st.months)) return null;
+  const o={ schema:st.schema||4, months:st.months.filter(m=>m&&m.id&&!m.closed), currentId:st.currentId, updatedAt:st.updatedAt||0 };
+  if(!o.months.length) return null;
+  o.months.forEach(m=>{ m.sections=m.sections||{}; for(const k in m.sections){ (m.sections[k]||[]).forEach(r=>{ if(!r.kind) r.kind="monthly"; }); } });
+  assignIds(o);
+  o.months.sort((a,b)=>absIdx(a.id)-absIdx(b.id));
+  ensureTwelveOpen(o);
+  return o;
 }
 
+/* ---------- Zustand (alles hier oben, damit nichts vor seiner Deklaration benutzt wird) ---------- */
 let state, view="month";
 let sync={secret:null,connected:false};
+let syncMeta={rev:0,dirty:false,fresh:false};  // rev = zuletzt gesehener Cloud-Stand, dirty = Änderungen noch nicht hochgeladen
+let syncBase=null;        // zuletzt abgeglichener Stand, Grundlage für das Zusammenführen
 let autoTimer=null;
+let editCount=0;          // zählt Eingaben, um Änderungen während eines laufenden Abgleichs zu erkennen
+let flushedAt=-1;
+let syncRunning=null, syncAgain=false, syncDeferred=false, choicePostponed=false;
 
 /* ---------- load ---------- */
+function readJson(k){ try{ return JSON.parse(store.get(k)); }catch(e){ return null; } }
 function load(){
-  const raw=store.get("finanzen.state");
-  if(raw){ try{ state=JSON.parse(raw); }catch(e){ state=defaultState(); } }
-  else state=defaultState();
-  if(!state.months||!state.months.length) state=defaultState();
-  if(!state.months.find(m=>m.id===state.currentId)) state.currentId=state.months[0].id;
-  state.months.forEach(m=>{ for(const k in m.sections){ (m.sections[k]||[]).forEach(r=>{ if(!r.kind) r.kind="monthly"; }); } });
-  state.months=state.months.filter(m=>!m.closed);   // abgeschlossene Monate entfernen
-  if(!state.months||!state.months.length) state=defaultState();
-  ensureTwelveOpen();
+  const saved=normalize(readJson("finanzen.state"));
+  state=saved||defaultState();
+  assignIds(state);
   if(!state.months.find(m=>m.id===state.currentId)) state.currentId=firstOpenId();
+  const meta=readJson("finanzen.sync");
+  if(meta) syncMeta=Object.assign(syncMeta,meta);
+  else syncMeta.fresh=!saved;               // neues Gerät: nur Beispielwerte, Cloud gewinnt immer
+  syncBase=readJson("finanzen.syncBase");
   const sec=store.get("finanzen.secret");
   if(sec){ sync.secret=sec; sync.connected=true; }
 }
+function saveLocal(){ store.set("finanzen.state",JSON.stringify(state)); }
+function saveMeta(){ store.set("finanzen.sync",JSON.stringify(syncMeta)); }
+// Nach jeder inhaltlichen Änderung. Reines Umschalten des Monats nutzt saveLocal().
 function persist(){
+  assignIds(state);
   state.updatedAt=Date.now();
-  store.set("finanzen.state",JSON.stringify(state));
+  editCount++; syncMeta.dirty=true; syncMeta.fresh=false;
+  saveLocal(); saveMeta();
 }
 function scheduleSync(){
   if(!sync.connected) return;
   clearTimeout(autoTimer);
   setSyncUI("syncing");
-  autoTimer=setTimeout(()=>push(true),1200);
+  autoTimer=setTimeout(()=>runSync(),800);
 }
 
 /* ---------- helpers ---------- */
@@ -474,7 +492,7 @@ function renderMonths(){
     const b=document.createElement("button");
     b.className="chip"+(m.id===state.currentId?" active":"")+(m.closed?" closed":"");
     b.innerHTML=(m.closed?'<span class="lock">🔒</span>':"")+chipLabel(m);
-    b.onclick=()=>{ state.currentId=m.id; persist(); render(); };
+    b.onclick=()=>{ state.currentId=m.id; saveLocal(); render(); };
     el.appendChild(b);
   });
   const add=document.createElement("button");
@@ -729,7 +747,7 @@ function renderYear(){
       <span class="ym">${(m.closed?"🔒 ":"")+m.label}</span>
       <span class="track"><span class="fill" style="background:${v<0?'var(--neg)':'var(--pos)'};${v<0?`right:50%;width:${w}%`:`left:50%;width:${w}%`}"></span></span>
       <span class="val num ${v<0?'neg':'pos'}">${eur0.format(v)}</span>`;
-    bar.onclick=()=>{ state.currentId=m.id; persist(); setView("month"); };
+    bar.onclick=()=>{ state.currentId=m.id; saveLocal(); setView("month"); };
     card.appendChild(bar);
   });
   root.appendChild(card);
@@ -753,7 +771,7 @@ function buildCarry(prev,newId){
     (prev.sections[s.key]||[]).forEach(r=>{
       const kind=r.kind||"monthly";
       if(kind==="once") return; // einmalige Positionen nicht übernehmen
-      const nr={name:r.name,kind};
+      const nr={id:r.id,name:r.name,kind};
       if(kind==="daily"){
         nr.dailyBudget=Number(r.dailyBudget)||0;
       } else if(kind==="turnus"){
@@ -772,7 +790,7 @@ function buildCarry(prev,newId){
 function addMonthFlow(){
   const nx=nextMonthId();
   if(state.months.find(m=>m.id===nx.id)){ toast("Monat existiert bereits"); return; }
-  const last=state.months[state.months.length-1];
+  const last=latestMonth();
   state.months.push({id:nx.id,label:nx.label,sections:buildCarry(last,nx.id)});
   state.currentId=nx.id; persist(); render(); scheduleSync();
   toast(nx.label+" angelegt");
@@ -814,8 +832,8 @@ document.getElementById("fileInput").onchange=e=>{
   const f=e.target.files[0]; if(!f) return;
   const rd=new FileReader();
   rd.onload=()=>{ try{ const d=JSON.parse(rd.result);
-      if(!d.months) throw 0;
-      if(confirm("Backup laden? Aktuelle Daten werden ersetzt.")){ state=d; normalizeAdopted(); persist(); render(); scheduleSync(); toast("Backup geladen"); }
+      const n=normalize(d); if(!n) throw 0;
+      if(confirm("Backup laden? Aktuelle Daten werden ersetzt.")){ state=n; if(!state.months.find(m=>m.id===state.currentId)) state.currentId=firstOpenId(); persist(); render(); scheduleSync(); toast("Backup geladen"); }
     }catch(err){ toast("Datei nicht lesbar"); } };
   rd.readAsText(f); e.target.value="";
 };
@@ -833,54 +851,189 @@ function setSyncUI(stateName){
   const ms=document.getElementById("menuSyncState"); if(ms) ms.textContent=sync.connected?"Verbunden":"Nicht verbunden";
   document.getElementById("disconnectBtn").style.display=sync.connected?"":"none";
 }
-async function push(silent){
-  if(!sync.connected) return;
-  try{
-    const res=await fetch(KV_URL,{
-      method:"PUT",
-      headers:{"Content-Type":"application/json","Authorization":"Bearer "+sync.secret},
-      body:JSON.stringify(state)});
-    if(!res.ok) throw new Error(res.status);
-    setSyncUI("on"); if(!silent) toast("Hochgeladen");
-  }catch(e){ setSyncUI("err"); if(!silent) toast("Upload fehlgeschlagen"); }
+
+/* --- Vergleichen und Zusammenführen --- */
+function canon(v){
+  if(Array.isArray(v)) return "["+v.map(canon).join(",")+"]";
+  if(v&&typeof v==="object") return "{"+Object.keys(v).filter(k=>v[k]!==undefined).sort().map(k=>JSON.stringify(k)+":"+canon(v[k])).join(",")+"}";
+  return v===undefined?"null":JSON.stringify(v);
 }
-// Liefert {status:"ok",data} | {status:"empty"} (404, noch nichts gespeichert) | {status:"error"}
-async function pull(silent){
-  if(!sync.connected) return {status:"error"};
-  try{
-    const res=await fetch(KV_URL,{headers:{"Authorization":"Bearer "+sync.secret}});
-    if(res.status===404){ setSyncUI("on"); return {status:"empty"}; }
-    if(res.status===401){ setSyncUI("err"); if(!silent) toast("Secret falsch"); return {status:"error"}; }
-    if(!res.ok) throw new Error(res.status);
-    const d=await res.json();   // Worker liefert die Daten direkt, kein .record-Wrapper
-    setSyncUI("on");
-    return {status:"ok", data:d};
-  }catch(e){ setSyncUI("err"); if(!silent) toast("Laden fehlgeschlagen"); return {status:"error"}; }
+const same=(a,b)=>canon(a)===canon(b);
+const clone=v=>v===undefined?undefined:JSON.parse(JSON.stringify(v));
+const byId=(arr,id)=>(arr||[]).find(x=>x.id===id);
+// Drei-Wege-Merge einer Liste mit IDs. Änderung schlägt Löschung.
+function mergeList(base,local,cloud,mergeItem){
+  const ids=[]; (cloud||[]).concat(local||[]).forEach(x=>{ if(!ids.includes(x.id)) ids.push(x.id); });
+  const out=[];
+  ids.forEach(id=>{
+    const b=byId(base,id), l=byId(local,id), c=byId(cloud,id);
+    if(l&&c) out.push(mergeItem(b,l,c));
+    else { const x=l||c; if(!b||!same(b,x)) out.push(clone(x)); }   // neu oder geändert: behalten; sonst gelöscht
+  });
+  return out;
 }
+function mergeStates(base,local,cloud){
+  let conflicts=0;
+  const field=(b,l,c)=>{ if(same(l,c)||same(c,b)) return l; if(same(l,b)) return c; conflicts++; return l; };
+  const mergeRow=(b,l,c)=>{
+    const o={};
+    new Set(Object.keys(c).concat(Object.keys(l))).forEach(k=>{ const v=clone(field(b?b[k]:undefined,l[k],c[k])); if(v!==undefined) o[k]=v; });
+    return o;
+  };
+  const mergeMonth=(b,l,c)=>{
+    const o={ id:l.id, label:field(b?b.label:undefined,l.label,c.label), sections:{} };
+    new Set(Object.keys(c.sections).concat(Object.keys(l.sections))).forEach(k=>{
+      o.sections[k]=mergeList(b?b.sections[k]:[],l.sections[k],c.sections[k],mergeRow);
+    });
+    return o;
+  };
+  const months=mergeList(base.months,local.months,cloud.months,mergeMonth);
+  const st=normalize({schema:local.schema,months,currentId:local.currentId,updatedAt:Date.now()});
+  return { state:st||clone(local), conflicts };
+}
+
+/* --- Übertragung --- */
+function authHeaders(){ return {"Content-Type":"application/json","Authorization":"Bearer "+sync.secret}; }
+// Der gerade geöffnete Monat ist Sache des Geräts und geht nicht in die Cloud.
+function payload(rev){ return JSON.stringify({schema:state.schema,months:state.months,updatedAt:state.updatedAt,rev}); }
+async function pull(){
+  try{
+    const res=await fetch(KV_URL,{headers:authHeaders(),cache:"no-store"});
+    if(res.status===404) return {status:"empty",rev:0};
+    if(res.status===401) return {status:"auth"};
+    if(!res.ok) return {status:"error"};
+    const raw=await res.json(), data=normalize(raw), rev=Number(raw&&raw.rev)||0;
+    return data?{status:"ok",data,rev}:{status:"empty",rev};
+  }catch(e){ return {status:"error"}; }
+}
+function setBase(months,updatedAt,rev,dirty){
+  syncBase={months:clone(months),updatedAt}; syncMeta.rev=rev; syncMeta.dirty=dirty; syncMeta.fresh=false;
+  store.set("finanzen.syncBase",JSON.stringify(syncBase)); saveMeta();
+}
+function applyState(st){
+  const cur=state.currentId; state=st;
+  state.currentId=state.months.find(m=>m.id===cur)?cur:firstOpenId();
+  saveLocal(); render();
+}
+// Während einer Eingabe darf der angezeigte Stand nicht ausgetauscht werden.
+function isEditing(){
+  const a=document.activeElement;
+  return document.getElementById("scrimAdd").classList.contains("open") ||
+    !!(a&&a.tagName==="INPUT"&&document.getElementById("viewMonth").contains(a));
+}
+function askChoice(cloud,upgrade){
+  if(syncMeta.fresh) return "cloud";
+  if(upgrade&&!syncMeta.dirty&&cloud.updatedAt>state.updatedAt) return "cloud";
+  if(choicePostponed) return "later";
+  const f=t=>t?new Date(t).toLocaleString("de-DE",{dateStyle:"short",timeStyle:"short"}):"unbekannt";
+  if(confirm("Dieses Gerät und die Cloud haben unterschiedliche Daten.\n\nCloud: "+f(cloud.updatedAt)+"\nDieses Gerät: "+f(state.updatedAt)+"\n\nCloud-Daten übernehmen?")) return "cloud";
+  if(confirm("Stattdessen die Cloud mit den Daten dieses Geräts überschreiben?\n\nAbbrechen = vorerst nichts ändern")) return "local";
+  choicePostponed=true; return "later";
+}
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+// Ein Abgleich: laden, bei Bedarf zusammenführen, hochladen. Ergebnis: ok | auth | error | later | deferred
+async function syncOnce(upgrade){
+  let conflicts=0;
+  for(let attempt=0;attempt<4;attempt++){
+    const res=await pull();
+    if(!sync.connected) return "error";
+    if(res.status==="auth"||res.status==="error") return res.status;
+    let expect=res.rev;
+    if(res.status==="ok"){
+      const cloud=res.data;
+      if(!syncBase){
+        if(!same(cloud.months,state.months)){
+          if(isEditing()){ syncDeferred=true; return "deferred"; }
+          const c=askChoice(cloud,upgrade);
+          if(c==="later") return "later";
+          if(c==="cloud"){ setBase(cloud.months,cloud.updatedAt,res.rev,false); applyState(cloud); return "ok"; }
+          setBase(cloud.months,cloud.updatedAt,res.rev,true);
+        } else { setBase(cloud.months,cloud.updatedAt,res.rev,false); return "ok"; }
+      } else {
+        // KV liefert kurz nach dem Speichern manchmal noch den vorherigen Stand: nicht übernehmen.
+        const stale=res.rev<syncMeta.rev && cloud.updatedAt<=(syncBase.updatedAt||0);
+        if(stale){ if(!syncMeta.dirty) return "ok"; expect=syncMeta.rev; }
+        else if(!syncMeta.dirty){
+          if(!same(cloud.months,state.months)){
+            if(isEditing()){ syncDeferred=true; return "deferred"; }
+            setBase(cloud.months,cloud.updatedAt,res.rev,false); applyState(cloud);
+          } else setBase(cloud.months,cloud.updatedAt,res.rev,false);
+          return "ok";
+        } else {
+          if(!same(cloud.months,syncBase.months)){
+            const m=mergeStates(syncBase,state,cloud);
+            if(!same(m.state.months,state.months)){
+              if(isEditing()){ syncDeferred=true; return "deferred"; }
+              applyState(m.state);
+            }
+            conflicts+=m.conflicts;
+          }
+          const done=same(state.months,cloud.months);
+          setBase(cloud.months,cloud.updatedAt,res.rev,!done);
+          if(done) return "ok";
+        }
+      }
+    }
+    const rev=Math.max(expect,syncMeta.rev)+1, body=payload(rev), sent=clone(state.months), sentAt=state.updatedAt, edits=editCount;
+    let put;
+    try{ put=await fetch(KV_URL+"?expect="+expect,{method:"PUT",headers:authHeaders(),body}); }catch(e){ return "error"; }
+    if(!sync.connected) return "error";
+    if(put.status===409){ await wait(300*(attempt+1)); continue; }   // anderes Gerät war schneller: neu laden und zusammenführen
+    if(put.status===401) return "auth";
+    if(!put.ok) return "error";
+    setBase(sent,sentAt,rev,editCount!==edits);
+    if(editCount!==edits) syncAgain=true;
+    if(conflicts) toast(conflicts===1?"1 Feld auf zwei Geräten geändert – Wert dieses Geräts behalten":conflicts+" Felder auf zwei Geräten geändert – Werte dieses Geräts behalten");
+    return "ok";
+  }
+  return "error";
+}
+// Es läuft immer nur ein Abgleich; weitere Anfragen werden danach nachgeholt.
+function runSync(upgrade){
+  if(!sync.connected) return Promise.resolve("error");
+  clearTimeout(autoTimer);
+  if(syncRunning){ syncAgain=true; return syncRunning; }
+  setSyncUI("syncing"); syncDeferred=false;
+  syncRunning=(async()=>{
+    let r; try{ r=await syncOnce(upgrade); }catch(e){ r="error"; }
+    syncRunning=null;
+    setSyncUI(!sync.connected?"local":(r==="ok"?"on":r==="deferred"?"syncing":"err"));
+    const again=syncAgain; syncAgain=false;
+    if(again&&r==="ok") scheduleSync();
+    return r;
+  })();
+  return syncRunning;
+}
+// Beim Verlassen der App noch offene Änderungen sofort abschicken (Browser-Limit für keepalive: 64 KB).
+function flush(){
+  if(!sync.connected||!syncMeta.dirty||!syncBase||flushedAt===editCount) return;
+  const expect=syncMeta.rev, rev=expect+1, body=payload(rev);
+  if(new Blob([body]).size>60000) return;
+  const sent=clone(state.months), sentAt=state.updatedAt, edits=editCount; flushedAt=editCount;
+  fetch(KV_URL+"?expect="+expect,{method:"PUT",headers:authHeaders(),body,keepalive:true}).then(res=>{
+    if(res.ok&&syncMeta.rev===expect&&!syncRunning) { setBase(sent,sentAt,rev,editCount!==edits); if(editCount===edits) setSyncUI("on"); }
+  }).catch(()=>{ flushedAt=-1; });
+}
+function resumeDeferred(){ if(syncDeferred) setTimeout(()=>{ if(syncDeferred&&!isEditing()) runSync(); },0); }
+const SYNC_MSG={ok:"Synchronisiert",auth:"Secret falsch",error:"Cloud nicht erreichbar",later:"Noch nicht abgeglichen",deferred:"Wird nach der Eingabe abgeglichen"};
 async function connectSync(){
   const s=document.getElementById("workerSecret").value.trim();
   if(!s){ toast("Worker-Secret eingeben"); return; }
-  sync.secret=s; sync.connected=true;
-  setSyncUI("syncing");
-  const res=await pull(true);
-  if(res.status==="error"){ sync.connected=false; sync.secret=null; setSyncUI("err"); toast("Verbindung/Secret prüfen"); return; }
+  if(syncRunning) await syncRunning;
+  const old=Object.assign({},sync);
+  sync.secret=s; sync.connected=true; choicePostponed=false;
+  const r=await runSync();
+  if(r!=="ok"){ sync=old; setSyncUI(sync.connected?"err":"local"); toast(SYNC_MSG[r]); return; }
   store.set("finanzen.secret",s);
-  if(res.status==="ok" && res.data && res.data.months && res.data.months.length){
-    if(confirm("In der Cloud liegen bereits Daten. Diese auf dieses Gerät übernehmen?\n\nOK = Cloud-Daten verwenden\nAbbrechen = lokale Daten in die Cloud hochladen")){
-      state=res.data; normalizeAdopted();
-      persist(); render(); toast("Cloud-Daten übernommen");
-    } else { await push(false); }
-  } else { await push(false); toast("Cloud eingerichtet"); }
-  setSyncUI("on"); closeSheets();
+  setSyncUI("on"); closeSheets(); toast("Verbunden");
 }
-async function manualPull(){
+async function manualSync(){
   if(!sync.connected){ toast("Erst verbinden"); return; }
-  const res=await pull(false);
-  if(res.status==="ok" && res.data && res.data.months){ state=res.data; normalizeAdopted(); persist(); render(); toast("Cloud geladen"); }
-  else if(res.status==="empty"){ toast("Cloud ist noch leer"); }
+  choicePostponed=false;
+  toast(SYNC_MSG[await runSync()]);
 }
-async function manualPush(){ if(!sync.connected){ toast("Erst verbinden"); return; } await push(false); }
 function disconnectSync(){
+  clearTimeout(autoTimer);
   sync.connected=false; sync.secret=null;
   store.del("finanzen.secret");
   setSyncUI("local"); closeSheets(); toast("Getrennt");
@@ -893,7 +1046,7 @@ function openSync(){ closeSheets();
 function openMenu(){ closeSheets();
   document.getElementById("menuSyncState").textContent=sync.connected?"Verbunden":"Nicht verbunden";
   document.getElementById("scrimMenu").classList.add("open"); }
-function closeSheets(){ document.querySelectorAll(".scrim").forEach(s=>s.classList.remove("open")); }
+function closeSheets(){ document.querySelectorAll(".scrim").forEach(s=>s.classList.remove("open")); resumeDeferred(); }
 document.querySelectorAll(".scrim").forEach(s=>s.addEventListener("click",e=>{ if(e.target===s) closeSheets(); }));
 
 let toastT;
@@ -904,8 +1057,15 @@ load();
 document.getElementById("menuVersion").textContent=VERSION;
 document.getElementById("footVersion").textContent=VERSION;
 render();
-if(sync.connected){ setSyncUI("on"); (async()=>{ const res=await pull(true); if(res.status==="ok" && res.data && res.data.months && (res.data.updatedAt||0)>(state.updatedAt||0)){ state=res.data; state.months.forEach(m=>{ for(const k in m.sections){ (m.sections[k]||[]).forEach(r=>{ if(!r.kind) r.kind="monthly"; }); } }); state.months=state.months.filter(m=>!m.closed); if(!state.months.length) state=defaultState(); ensureTwelveOpen(); if(!state.months.find(m=>m.id===state.currentId)) state.currentId=firstOpenId(); persist(); render(); } })(); }
-else setSyncUI("local");
+if(sync.connected) runSync(true); else setSyncUI("local");
+document.addEventListener("visibilitychange",()=>{
+  if(document.visibilityState==="hidden"){ flush(); return; }
+  if(!isEditing()) render();     // Tagesbudget auf das heutige Datum bringen
+  if(sync.connected) runSync(true);
+});
+window.addEventListener("pagehide",flush);
+window.addEventListener("online",()=>{ if(sync.connected) runSync(true); });
+document.getElementById("viewMonth").addEventListener("focusout",resumeDeferred);
 
 if("serviceWorker" in navigator){ window.addEventListener("load",()=>navigator.serviceWorker.register("sw.js").catch(()=>{})); }
 </script>
